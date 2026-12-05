@@ -90,7 +90,16 @@ jobs:
               --jq '.[] | .sha + "\t" + ([.commit.author.email, (.commit.author.date | fromdateiso8601 | tostring), (.commit.message | sub("\\s+$"; "") | @base64)] | tojson)' 2>/dev/null || true)
             [ ${#shas[@]} -gt 0 ] || return 0
             # PR のコミットの中身を比べるため、PR の head を取ってくる（取れなければ下の cat-file で一致しない扱い）
-            git fetch -q origin "refs/pull/$1/head" 2>/dev/null || true
+            local head=""
+            git fetch -q origin "refs/pull/$1/head" 2>/dev/null && head=$(git rev-parse -q --verify FETCH_HEAD 2>/dev/null) || head=""
+            # API の PR のコミットの一覧は古い順に250件で切れる（GitHub の上限）。末尾からさかのぼると1件目で一致せず、
+            # 正しい Rebase and merge でも Issue が立つ。250件以上返ったら、取ってきた PR の head から Git で全件を作り直す
+            # （照合キーは key_of と同じ形）。head が取れなければ API の分のまま（Issue の側に倒れる）。
+            # 2026-12-04、tsukineko-grimoire#31・okane-kenko#115 の Codex の QA
+            if [ ${#shas[@]} -ge 250 ] && [ -n "$head" ]; then
+              shas=(); keys=()
+              while IFS= read -r s; do [ -n "$s" ] && { shas+=("$s"); keys+=("$(key_of "$s")"); }; done < <(git rev-list --reverse "$BEFORE..$head")
+            fi
             for ((i = ${#keys[@]} - 1; i >= 0; i--)); do
               # push の前に main にあったコミット、マージコミット（親が2つ以上）まではさかのぼらない
               git merge-base --is-ancestor "$cur" "$BEFORE" && return 0
