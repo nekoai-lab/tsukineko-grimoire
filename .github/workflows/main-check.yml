@@ -1,0 +1,200 @@
+name: main-check
+
+# main への push が PR 経由かを確かめ、そうでなければ Issue を立てる（止めずに気づく）
+# push の範囲（before..after）のコミットを全部見て、PR のマージで入った分（Rebase and merge で載り直った分を含む）を除いた残りを調べる
+# このワークフロー自身を消す push では動かない（消した後の版で起動するため）。それは bin/preflight が origin/main を見て気づく
+# PR を通さない push でも、変わったファイルが全部 .github/direct-push-allow の glob に一致すれば OK
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 初回コミットは対象外
+        id: first
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            echo "main の作成（初回コミット）なので対象外"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.first.outputs.skip != 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: PR 経由か、direct-push-allow に一致するか確かめる
+        if: steps.first.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+          ACTOR: ${{ github.actor }}
+          COMPARE: ${{ github.event.compare }}
+          BASE: ${{ github.ref_name }}
+        run: |
+          # PR のマージで入ったコミットか。この SHA を作った、main（BASE）向けのマージ済み PR だけを数える。別ブランチ向けにマージ済みの
+          # PR のコミットが main に直接 push されたときに「PR 経由」と誤認しないため（2026-11-18、family-study-assistant #2 の QA）
+          pr_of_merge() {  # pr_of_merge <sha> <試す回数>：その PR の番号を出す。無ければ 1 を返す
+            local pr i
+            for ((i = 1; i <= $2; i++)); do
+              # API が一時的に空の応答を返すと gh が "unexpected end of JSON input" で落ちる（2026-11-17 実例）。0 件扱いで次を試す
+              pr=$(gh api "repos/$REPO/commits/$1/pulls" --jq "[.[] | select(.merged_at != null and .base.ref == \"$BASE\" and .merge_commit_sha == \"$1\")][0].number // empty" 2>/dev/null) || pr=""
+              if [ -n "$pr" ]; then echo "$pr"; return 0; fi
+              [ "$i" -lt "$2" ] && sleep 10
+            done
+            return 1
+          }
+
+          # Rebase and merge では PR のコミットが1本ずつ main に載り直り、PR の merge_commit_sha は末尾のコミットだけを指す。
+          # 末尾から1つ目の親へさかのぼり、PR のコミット（新しい順）と作者・作者の日時・メッセージが一致し、かつ変更の中身が同じ間を
+          # PR の分として出す。載り直しでも作者・日時・メッセージは変わらない（変わるのはコミットした人と日時）。
+          # 中身は「PR の元のコミットの変更を、候補の親に当てたツリー」と「候補のツリー」が一字一句同じかで比べる（cherry-pick と同じ当て方）。
+          # 作者・日時・メッセージだけ真似た直接のコミットを PR の分と見ないため。patch-id は空白を見ず、差分の前後の行の違いで
+          # 正しい Rebase も外すのでやめた（2026-11-24、ai-dev-harness#91 の QA 1回目・2回目）。
+          # スカッシュは末尾が PR のどのコミットとも一致しないので何も出さない。載り直しで衝突を直したコミットも一致せず、Issue の側に倒れる。
+          # 一致しなくなったら止める（その先は別の push や直接のコミット）。2026-11-23、grimoire#31・okane-kenko#115 の Codex の再レビュー
+          # 照合キーはタブ区切りにせず1行の JSON 配列にする。メッセージが空だとタブ区切りの末尾のタブが IFS=$'\t' read で消え、
+          # API 側と一致せずさかのぼりが止まった（2026-11-25、ai-dev-harness#91 の5回目の QA）
+          key_of() {  # key_of <sha>：[作者のメール, 作者の日時（秒）, メッセージ（末尾の空白を除いて base64）] の JSON
+            jq -rn --arg e "$(git log -1 --format=%ae "$1")" --arg t "$(git log -1 --format=%at "$1")" --arg m "$(git log -1 --format=%B "$1")" \
+              '[$e, $t, ($m | sub("\\s+$"; "") | @base64)] | tojson'
+          }
+          same_change() {  # same_change <候補の sha> <PR の元のコミット>：元のコミットの変更を候補の親に当てると、候補のツリーと同じになるか
+            local out t
+            # PR の元のコミットも親が1つのものだけ（マージコミットは当て方が決まらないので一致しない扱い）
+            [ "$(git rev-list --parents -n 1 "$2" | wc -w)" -eq 2 ] || return 1
+            # 衝突したら merge-tree は 0 以外で終わる → 一致しない扱い（Issue の側に倒れる）。終了コードを落とさないよう
+            # パイプに流さずに受け、0 のときだけ1行目（ツリー）を比べる（head に流すと pipefail の無い run では衝突を見逃す。
+            # 2026-11-24、ai-dev-harness#91 の3回目の QA）
+            out=$(git merge-tree --write-tree --merge-base="$2^1" "$1^1" "$2" 2>/dev/null) || return 1
+            t=${out%%$'\n'*}
+            [ -n "$t" ] && [ "$t" = "$(git rev-parse "$1^{tree}")" ]
+          }
+          rebased_from_pr() {  # rebased_from_pr <PR番号> <末尾の sha>
+            local shas=() keys=() s k cur="$2" i
+            while IFS=$'\t' read -r s k; do [ -n "$s" ] && { shas+=("$s"); keys+=("$k"); }; done < <(gh api --paginate "repos/$REPO/pulls/$1/commits?per_page=100" \
+              --jq '.[] | .sha + "\t" + ([.commit.author.email, (.commit.author.date | fromdateiso8601 | tostring), (.commit.message | sub("\\s+$"; "") | @base64)] | tojson)' 2>/dev/null || true)
+            [ ${#shas[@]} -gt 0 ] || return 0
+            # PR のコミットの中身を比べるため、PR の head を取ってくる（取れなければ下の cat-file で一致しない扱い）
+            local head=""
+            git fetch -q origin "refs/pull/$1/head" 2>/dev/null && head=$(git rev-parse -q --verify FETCH_HEAD 2>/dev/null) || head=""
+            # API の PR のコミットの一覧は古い順に250件で切れる（GitHub の上限）。末尾からさかのぼると1件目で一致せず、
+            # 正しい Rebase and merge でも Issue が立つ。250件以上返ったら、PR のマージ時点のベースと head（pulls/<番号> の
+            # base.sha・head.sha）の間を Git で全件作り直す（照合キーは key_of と同じ形）。2026-12-04、tsukineko-grimoire#31・okane-kenko#115 の Codex の QA
+            # 範囲を push の前（BEFORE）から取ると、同じ push で PR の前に入った PR の外の直接コミットまで候補に入り、PR の分と
+            # 見てしまう（2026-12-05、okane-kenko#115 の Codex の QA）。作り直した件数が pulls/<番号> の commits と合わない、
+            # ベースか head が取れないときは API の分のまま（Issue の側に倒れる）
+            if [ ${#shas[@]} -ge 250 ] && [ -n "$head" ]; then
+              local pr_base="" pr_head="" pr_n="" got_s=() got_k=()
+              IFS=$'\t' read -r pr_base pr_head pr_n < <(gh api "repos/$REPO/pulls/$1" \
+                --jq '[(.base.sha // ""), (.head.sha // ""), (.commits // "" | tostring)] | join("\t")' 2>/dev/null || true) || true
+              if [ -n "$pr_base" ] && [ -n "$pr_head" ] && [ -n "$pr_n" ] \
+                && git cat-file -e "$pr_base^{commit}" 2>/dev/null && git cat-file -e "$pr_head^{commit}" 2>/dev/null; then
+                while IFS= read -r s; do [ -n "$s" ] && { got_s+=("$s"); got_k+=("$(key_of "$s")"); }; done < <(git rev-list --reverse "$pr_base..$pr_head")
+                if [ "${#got_s[@]}" -gt 0 ] && [ "${#got_s[@]}" = "$pr_n" ]; then shas=("${got_s[@]}"); keys=("${got_k[@]}"); fi
+              fi
+            fi
+            for ((i = ${#keys[@]} - 1; i >= 0; i--)); do
+              # push の前に main にあったコミット、マージコミット（親が2つ以上）まではさかのぼらない
+              git merge-base --is-ancestor "$cur" "$BEFORE" && return 0
+              [ "$(git rev-list --parents -n 1 "$cur" | wc -w)" -eq 2 ] || return 0
+              [ "$(key_of "$cur")" = "${keys[$i]}" ] || return 0
+              git cat-file -e "${shas[$i]}^{commit}" 2>/dev/null || return 0
+              same_change "$cur" "${shas[$i]}" || return 0
+              echo "$cur"
+              cur=$(git rev-parse "$cur^1")
+            done
+          }
+
+          reason=""
+          if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            reason="push の前のコミットが見つからない（force push の可能性）"
+            notice="$reason"
+          elif ! git merge-base --is-ancestor "$BEFORE" "$SHA"; then
+            # push の前のコミットが push の後の祖先にない（巻き戻し・書き換え）。before..after が空になっても OK にしない
+            # （2026-11-23、ai-dev-harness#90 の QA）
+            reason="push の前のコミットが push の後の祖先にない（force push・巻き戻しの可能性）"
+            notice="$reason"
+          else
+            # push で main に入ったコミットを、main の1本目の親の筋（first-parent）でたどり、PR のマージで入った分を除く。
+            # 末尾だけで判定すると、同じ push の途中の直接のコミットを見逃す（2026-11-23、okane-kenko#115 の QA）。
+            # PR のマージなら、そのコミットと、それで新しく入ったブランチ側のコミット（<sha>^1..<sha>）を除く。
+            # マージ直後は API に反映されるまで少しかかることがあるので、末尾は3回まで試す（途中は前の push で反映済み）
+            # 連想配列は使わない（手元の試験を macOS の bash 3.2 でも回すため）。改行区切りの一覧で持つ
+            via_pr=$'\n'
+            while IFS= read -r c; do
+              tries=1; [ "$c" = "$SHA" ] && tries=3
+              if pr=$(pr_of_merge "$c" "$tries"); then
+                via_pr+="$(git rev-list "$c^1..$c")"$'\n'
+                via_pr+="$(rebased_from_pr "$pr" "$c")"$'\n'
+              fi
+            done < <(git rev-list --first-parent "$BEFORE..$SHA")
+            direct=()
+            while IFS= read -r c; do
+              case "$via_pr" in *$'\n'"$c"$'\n'*) ;; *) direct+=("$c") ;; esac
+            done < <(git rev-list "$BEFORE..$SHA")
+            if [ ${#direct[@]} -eq 0 ]; then
+              echo "PR 経由: OK"
+              exit 0
+            fi
+
+            # PR を通していないコミットがある。それらで変わったファイルが全部 direct-push-allow に一致するか
+            # 許可リストは push の前の版を読む（同じ push で許可を広げても効かない）
+            patterns=()
+            while IFS= read -r line || [ -n "$line" ]; do
+              line="${line%%#*}"
+              line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+              [ -n "$line" ] && patterns+=("$line")
+            done < <(git show "$BEFORE:.github/direct-push-allow" 2>/dev/null || true)
+
+            outside=()
+            while IFS= read -r f; do
+              [ -z "$f" ] && continue
+              ok=0
+              for p in "${patterns[@]}"; do
+                # shellcheck disable=SC2053  # glob として照合する（* は / もまたぐ）
+                if [[ "$f" == $p ]]; then ok=1; break; fi
+              done
+              [ $ok = 1 ] || outside+=("$f")
+            # PR を通していないコミットごとに変わったパスを見る（同じ push で足して消したファイルも数える。
+            # マージコミットは1つ目の親との差分）。2026-11-18、family-study-assistant #2 の QA
+            done < <(for c in "${direct[@]}"; do git log -1 --format= --name-only --no-renames --diff-merges=first-parent "$c"; done | sort -u)
+
+            if [ ${#outside[@]} -eq 0 ]; then
+              echo "PR を通していないコミットはあるが、変わったファイルが全部 direct-push-allow に一致: OK"
+              exit 0
+            fi
+            reason="PR を通していないコミット ${#direct[@]} 件。direct-push-allow に一致しないファイル（${#outside[@]} 件）: $(printf '%s ' "${outside[@]:0:20}")"
+            # 外部（ntfy）に送るのは件数だけ。ファイル名に個人名などが入りうるので、パスは Issue（リポジトリの中）にだけ書く
+            notice="direct-push-allow に一致しないファイルが ${#outside[@]} 件"
+          fi
+
+          echo "PR を通さずに main に入った: $SHA"
+          echo "$reason"
+          short=${SHA:0:7}
+          gh label create direct-push --repo "$REPO" --color D93F0B \
+            --description "PR を通さずに main に入った変更" --force
+          issue_url=$(gh issue create --repo "$REPO" --label direct-push \
+            --title "PR を通さずに main に入った変更: $short" \
+            --body "$(printf 'main に PR を通さないコミットが入りました。\n\n- コミット: %s\n- push した人: %s\n- 差分: %s\n- 理由: %s\n\n中身を確かめて、問題なければこの Issue を閉じてください。問題があれば revert の PR を作ってください。\nmain に直接でよいパスなら、.github/direct-push-allow に glob を足す PR を作ってください。\n\n（main-check.yml が自動で立てた Issue）' "$SHA" "$ACTOR" "$COMPARE" "$reason")")
+
+          # 外部（ntfy）には push した人のログイン名も送らない。誰が push したかは Issue（リポジトリの中）にだけ書く（2026-11-23、grimoire#31 の QA）
+          if [ -n "$NTFY_TOPIC" ]; then
+            jq -n --arg topic "$NTFY_TOPIC" --arg title "main への直接 push: $REPO" --arg msg "PR を通さないコミット ${short}。${notice}。Issue を開いて中身を確かめてください" --arg url "$issue_url" \
+              '{topic: $topic, title: $title, message: $msg, priority: 4, tags: ["warning"], click: $url}' \
+              | curl -fsS --max-time 10 -o /dev/null -H 'Content-Type: application/json' --data-binary @- https://ntfy.sh/ || true
+          fi
