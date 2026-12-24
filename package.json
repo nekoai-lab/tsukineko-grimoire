@@ -15,7 +15,7 @@
     "@google-cloud/discoveryengine": "^2.5.3",
     "@google-cloud/storage": "^7.0.0",
     "@types/pdf-parse": "^1.1.5",
-    "axios": "^1.6.0",
+    "axios": "^1.22.0",
     "cheerio": "^1.2.0",
     "clsx": "^2.1.1",
     "fast-xml-parser": "^5.12.0",
