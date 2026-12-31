@@ -19,7 +19,7 @@
     "cheerio": "^1.2.0",
     "clsx": "^2.1.1",
     "fast-xml-parser": "^5.12.0",
-    "firebase": "^11.10.0",
+    "firebase": "^13.5.1",
     "firebase-admin": "^13.10.0",
     "framer-motion": "^11.0.0",
     "lucide-react": "^0.400.0",
